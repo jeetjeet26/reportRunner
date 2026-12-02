@@ -29,6 +29,8 @@ NOTION_API_KEY=secret_...
 NOTION_CLIENTS_DB_ID=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ANTHROPIC_API_KEY=sk-ant-...
+# Optional; defaults to this supported model for extraction and drafting:
+ANTHROPIC_MODEL=claude-sonnet-4-6
 ```
 
 3) Run the dev server:
@@ -136,9 +138,11 @@ Use these endpoints to manage short‑lived upload sessions when Notion is missi
 - Channel allow‑list logic in `lib/channels.ts` and markdown gating in `lib/format.ts`.
 
 ## Troubleshooting
+- **Anthropic model not found / retired (404)**: Set `ANTHROPIC_MODEL` to a supported model in the hosting environment. Sonnet 4.5 retired on November 30, 2026; this app defaults to `claude-sonnet-4-6`. On Heroku, `heroku config:set ANTHROPIC_MODEL=claude-sonnet-4-6 -a reportrunner` creates a release and restarts the app without replacing its deployed code. Check both extraction and drafting after a model change. Review [Anthropic model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations) before future upgrades.
 - **Client not found**: Ensure the `Client` title matches exactly in Notion.
 - **Missing PDF**: Add a PDF file block to the monthly page or provide a public direct PDF URL. Non‑direct links (e.g., Google Drive HTML viewers) are rejected.
 - **Invalid extraction JSON**: The server retries once with stricter validation; if it persists, check PDF quality or reduce length.
+- **Reports stuck running**: The stream emits keepalive events, closes on failures, and marks unfinished jobs as errors. Check the visible error before retrying; an interrupted Notion post may already have completed. Notion reads are paced and retry transient failures; selected recaps are fetched directly by ID.
 - **SSE blocked**: Some proxies buffer SSE. Use the POST endpoint or test locally.
 
 ## Scripts
@@ -147,6 +151,7 @@ npm run dev     # start dev server
 npm run build   # build for production
 npm run start   # start production server
 npm run lint    # lint
+npm test        # regression tests (Node.js 22.13+; app runtime remains Node.js 20)
 ```
 
 ## Notes

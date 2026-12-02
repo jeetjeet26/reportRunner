@@ -1,0 +1,26 @@
+name: Verify ReportRunner
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - run: npm test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+        env:
+          NOTION_API_KEY: placeholder
+          NOTION_CLIENTS_DB_ID: '00000000000000000000000000000000'
+          NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID: '00000000000000000000000000000000'
+          ANTHROPIC_API_KEY: placeholder
+          NEXT_TELEMETRY_DISABLED: '1'

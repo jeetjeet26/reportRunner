@@ -25,6 +25,8 @@ type JobState = {
 };
 
 export default function BulkRunner() {
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isRunning, setIsRunning] = useState(false);
   const [months, setMonths] = useState<string[]>([]);
   const [month, setMonth] = useState<string>("");
   const [recaps, setRecaps] = useState<Recap[]>([]);
@@ -32,6 +34,8 @@ export default function BulkRunner() {
   const [jobs, setJobs] = useState<Record<string, JobState>>({});
   const [concurrency] = useState<number>(3);
   const esRef = useRef<EventSource | null>(null);
+  const stopRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => { stopRef.current?.(); }, []);
   const [loadingMonths, setLoadingMonths] = useState<boolean>(false);
   const [loadingRecaps, setLoadingRecaps] = useState<boolean>(false);
   const [uploadSessions, setUploadSessions] = useState<Record<string, { sessionId: string; status: { uploadedCount: number; requiredTotal: number; notionPdfCount: number; canSelect: boolean; remainingMissing: number; expiresAt: number } | null; uploading?: boolean }>>({});
@@ -49,8 +53,9 @@ export default function BulkRunner() {
       try {
         const res = await fetch("/api/bulk/months");
         const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Could not load months");
         if (Array.isArray(json.months)) setMonths(json.months);
-      } catch {}
+      } catch (err: any) { setLoadError(err.message || "Could not load months"); }
       finally {
         setLoadingMonths(false);
       }
@@ -58,6 +63,8 @@ export default function BulkRunner() {
   }, []);
 
   const loadRecaps = async (m: string) => {
+    stopRun();
+    setLoadError(null);
     setRecaps([]);
     setSelected(new Set());
     setJobs({});
@@ -66,8 +73,9 @@ export default function BulkRunner() {
     try {
       const res = await fetch(`/api/bulk/recaps?month=${encodeURIComponent(m)}`);
       const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Could not load recaps");
       if (Array.isArray(json.recaps)) setRecaps(json.recaps);
-    } catch {}
+    } catch (err: any) { setLoadError(err.message || "Could not load recaps"); }
     finally {
       setLoadingRecaps(false);
     }
@@ -85,11 +93,12 @@ export default function BulkRunner() {
   const clearAll = () => setSelected(new Set());
 
   const startRun = () => {
-    if (!month || selected.size === 0) return;
+    if (!month || selected.size === 0 || esRef.current) return;
+    setIsRunning(true);
     // Reset job states
     const init: Record<string, JobState> = {};
     recaps.filter(r => selected.has(r.jobId)).forEach(r => {
-      init[r.jobId] = { jobId: r.jobId, label: r.descriptor, status: "running" };
+      init[r.jobId] = { jobId: r.jobId, label: r.descriptor, status: "pending", phase: "Loading selected recaps" };
     });
     setJobs(init);
 
@@ -102,46 +111,71 @@ export default function BulkRunner() {
     }
     const url = `/api/bulk/stream?month=${encodeURIComponent(month)}&ids=${encodeURIComponent(ids)}&concurrency=${concurrency}&sessions=${encodeURIComponent(JSON.stringify(sessionsMap))}`;
     const es = new EventSource(url);
+    let lastEventAt = Date.now();
+    const touch = () => { lastEventAt = Date.now(); };
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastEventAt > 90000) finish("The report connection stopped responding. Check Notion before retrying to avoid a duplicate report.");
+    }, 15000);
+    const finish = (message?: string) => {
+      clearInterval(watchdog);
+      es.close();
+      if (esRef.current !== es) return;
+      esRef.current = null;
+      setIsRunning(false);
+      setJobs(prev => Object.fromEntries(Object.entries(prev).map(([id, job]) => [id,
+        job.status === "pending" || job.status === "running"
+          ? { ...job, status: "error" as const, error: message || "The run ended before this report finished. Please retry." }
+          : job.postStatus === "posting"
+            ? { ...job, postStatus: "post_error" as const, postError: "Posting was not confirmed. Check Notion before retrying." }
+            : job
+      ])));
+    };
+    es.addEventListener("heartbeat", touch);
+    es.addEventListener("batch_start", touch);
+    es.onerror = () => finish("The report connection was interrupted. Check Notion before retrying to avoid a duplicate report.");
     esRef.current = es;
 
     es.addEventListener("job_start", (e: MessageEvent) => {
+      touch();
       const data = JSON.parse((e as MessageEvent).data);
       setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: data.label }), label: data.label, status: "running" } }));
     });
     es.addEventListener("job_phase", (e: MessageEvent) => {
+      touch();
       const data = JSON.parse((e as MessageEvent).data);
-      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), status: "running", phase: data.phase } }));
+      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), status: prev[data.jobId]?.markdown ? "done" : "running", phase: data.phase } }));
     });
     es.addEventListener("job_result", (e: MessageEvent) => {
+      touch();
       const data = JSON.parse((e as MessageEvent).data);
       setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), status: "done", markdown: data.markdown, postStatus: "posting" } }));
     });
     es.addEventListener("job_posted", (e: MessageEvent) => {
+      touch();
       const data = JSON.parse((e as MessageEvent).data);
-      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), postStatus: "posted" } }));
+      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), postStatus: "posted", phase: "Done" } }));
     });
     es.addEventListener("job_post_error", (e: MessageEvent) => {
+      touch();
       const data = JSON.parse((e as MessageEvent).data);
-      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), postStatus: "post_error", postError: data.message } }));
+      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), postStatus: "post_error", phase: "Report ready", postError: data.message } }));
     });
     es.addEventListener("job_error", (e: MessageEvent) => {
+      touch();
       const data = JSON.parse((e as MessageEvent).data);
+      if (!data.jobId) {
+        finish(data.message || "The batch could not start. Please retry.");
+        return;
+      }
       if (data.jobId) {
         setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), status: "error", error: data.message } }));
       }
     });
-    es.addEventListener("done", () => {
-      es.close();
-      esRef.current = null;
-    });
+    es.addEventListener("done", () => finish());
+    stopRef.current = () => finish("Stopped. Check Notion before retrying to avoid duplicate reports.");
   };
 
-  const stopRun = () => {
-    if (esRef.current) {
-      esRef.current.close();
-      esRef.current = null;
-    }
-  };
+  const stopRun = () => { stopRef.current?.(); };
 
   const onChangeMarkdown = (jobId: string, next: string) => {
     setJobs(prev => {
@@ -229,7 +263,7 @@ export default function BulkRunner() {
         <div style={{ marginLeft: "auto", display: "flex", gap: 12 }}>
           <button
             onClick={startRun}
-            disabled={!month || selected.size === 0}
+            disabled={isRunning || !month || selected.size === 0}
             style={{
               padding: "10px 16px",
               fontSize: 14,
@@ -245,7 +279,7 @@ export default function BulkRunner() {
           </button>
           <button
             onClick={stopRun}
-            disabled={!esRef.current}
+            disabled={!isRunning}
             style={{
               padding: "10px 16px",
               fontSize: 14,
@@ -262,6 +296,7 @@ export default function BulkRunner() {
         </div>
       </div>
 
+      {loadError && <div role="alert" style={{ color: "#b00020", marginTop: 12 }}>{loadError}</div>}
       <div style={{ marginTop: 16, display: "grid", gap: 12 }}>
         {loadingRecaps && (
           <div aria-live="polite" style={{ display: "flex", alignItems: "center", gap: 12, padding: 12, border: "1px solid #e5e7eb", borderRadius: 8, background: "#f9fafb" }}>

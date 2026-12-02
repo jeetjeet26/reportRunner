@@ -2,7 +2,7 @@ export const runtime = "nodejs";
 
 import { NextRequest } from "next/server";
 import { env } from "@/lib/env";
-import { listRecapsByMonth, fetchClientByExactCommunity, fetchClientByExactTitle, matchPdfToCommunity, postMarkdownAsBlocksToPage } from "@/lib/notion";
+import { getRecapsByIds, fetchClientByExactCommunity, fetchClientByExactTitle, matchPdfToCommunity, postMarkdownAsBlocksToPage } from "@/lib/notion";
 import { normalizeChannels, filterExtractionByAllowedChannels } from "@/lib/channels";
 import { downloadPdfToTmp, isDirectPdfUrl } from "@/lib/pdf";
 import { extractFromPdfToJson, draftMarkdownReport } from "@/lib/claude";
@@ -31,7 +31,11 @@ export async function GET(req: NextRequest) {
   const month = (searchParams.get("month") || "").trim();
   const idsCsv = (searchParams.get("ids") || "").trim();
   const concurrencyParam = Number(searchParams.get("concurrency") || "3");
-  const concurrency = Number.isFinite(concurrencyParam) && concurrencyParam > 0 ? Math.min(concurrencyParam, 5) : 3;
+  const concurrency = Number.isFinite(concurrencyParam) && concurrencyParam > 0 ? Math.min(Math.floor(concurrencyParam), 5) || 1 : 3;
+  const wantedIds = Array.from(new Set(idsCsv.split(",").map(s => s.trim()).filter(Boolean)));
+  if (!month || !wantedIds.length || wantedIds.some(id => !/^[0-9a-f-]{32,36}$/i.test(id))) {
+    return new Response(sseFormat("job_error", { message: "Choose a month and valid recap rows." }) + sseFormat("done", {}), { headers: { "content-type": "text/event-stream" } });
+  }
   // Optional: mapping of rowId -> upload sessionId for including locally uploaded PDFs
   let sessionMap: Record<string, string> = {};
   const sessionsParam = searchParams.get("sessions");
@@ -43,50 +47,29 @@ export async function GET(req: NextRequest) {
   const writer = stream.writable.getWriter();
   const encoder = new TextEncoder();
 
+  let cancelled = false;
+  let closed = false;
   async function send(event: string, data: unknown) {
+    if (cancelled || closed) throw new Error("Report stream closed");
     await writer.write(encoder.encode(sseFormat(event, data)));
   }
-
-  if (!month) {
-    await send("job_error", { message: "Missing month" });
-    await writer.close();
-    return new Response(stream.readable, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-accel-buffering": "no" } });
-  }
-  if (!idsCsv) {
-    await send("job_error", { message: "No ids provided" });
-    await writer.close();
-    return new Response(stream.readable, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-accel-buffering": "no" } });
-  }
+  const heartbeat = setInterval(() => {
+    void send("heartbeat", {}).catch(() => { cancelled = true; clearInterval(heartbeat); });
+  }, 15000);
+  const onAbort = () => {
+    cancelled = true;
+    clearInterval(heartbeat);
+    void writer.abort().catch(() => {});
+  };
+  req.signal.addEventListener("abort", onAbort, { once: true });
+  if (req.signal.aborted) onAbort();
 
   (async () => {
     try {
-      const all = await listRecapsByMonth(month);
-      const wanted = new Set(idsCsv.split(",").map(s => s.trim()).filter(Boolean));
-      const jobs: Job[] = all
-        .filter(r => wanted.has(r.rowId))
-        .map(r => ({ jobId: r.rowId, communities: r.communities, pdfUrls: r.pdfUrls, lookerUrl: r.lookerUrl, label: r.descriptor }));
-
-      // Worker pool
-      let active = 0;
+      await send("batch_start", { count: wantedIds.length });
+      const all = await getRecapsByIds(wantedIds, month);
+      const jobs: Job[] = all.map(r => ({ jobId: r.rowId, communities: r.communities, pdfUrls: r.pdfUrls, lookerUrl: r.lookerUrl, label: r.descriptor }));
       let index = 0;
-      let cancelled = false;
-
-      const runNext = async () => {
-        if (cancelled) return;
-        if (index >= jobs.length && active === 0) {
-          await send("done", {});
-          await writer.close();
-          return;
-        }
-        while (active < concurrency && index < jobs.length) {
-          const job = jobs[index++];
-          active++;
-          void runJob(job).finally(async () => {
-            active--;
-            void runNext();
-          });
-        }
-      };
 
       // Helpers to read an upload manifest from tmp by sessionId
       function readUploadManifest(sessionId: string): null | {
@@ -109,6 +92,7 @@ export async function GET(req: NextRequest) {
       async function runJob(job: Job) {
         const { jobId, communities, pdfUrls, lookerUrl } = job;
         try {
+          if (cancelled) return;
           await send("job_start", { jobId, label: job.label });
           await send("job_phase", { jobId, phase: "Finding client" });
 
@@ -261,6 +245,7 @@ export async function GET(req: NextRequest) {
             // Extract per community, merging within each community
             const perCommunity: Array<{ community: string; extraction: any }> = [];
             for (const community of communities) {
+              if (cancelled) return;
               const urls = communityToUrls.get(community) || uniqueUrls;
               const extractions: any[] = [];
               console.log(`[runJob ${jobId}] Extracting for community: ${community} (${urls.length} PDFs)`);
@@ -352,6 +337,7 @@ export async function GET(req: NextRequest) {
               per_community: perCommunityFiltered,
             };
 
+            if (cancelled) return;
             let markdown = await draftMarkdownReport({ contextPacketJson: JSON.stringify(contextPacket), extractionJson: JSON.stringify(filtered ?? {}) });
             console.log(`[runJob ${jobId}] Draft complete, polishing...`);
             markdown = gateChannelsInMarkdown(markdown, allowed_channels);
@@ -363,6 +349,7 @@ export async function GET(req: NextRequest) {
             // Auto-post to Notion
             await send("job_phase", { jobId, phase: "Posting to Notion" });
             try {
+              if (cancelled) return;
               await postMarkdownAsBlocksToPage({ pageId: jobId, markdown });
               console.log(`[runJob ${jobId}] Successfully posted to Notion`);
               await send("job_posted", { jobId });
@@ -383,10 +370,27 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      await runNext();
+      await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
+        while (!cancelled) {
+          const job = jobs[index++];
+          if (!job) return;
+          await runJob(job);
+        }
+      }));
+      if (!cancelled) await send("done", {});
     } catch (err: any) {
-      await send("job_error", { message: String(err?.message || err) || "Unknown error" });
-      try { await send("done", {}); } finally { await writer.close(); }
+      if (!cancelled) {
+        try {
+          await send("job_error", { message: String(err?.message || err) || "Unknown error" });
+          await send("done", {});
+        } catch {}
+      }
+    } finally {
+      clearInterval(heartbeat);
+      req.signal.removeEventListener("abort", onAbort);
+      closed = true;
+      try { await writer.close(); } catch {}
+
     }
   })();
 

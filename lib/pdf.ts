@@ -42,8 +42,6 @@ export async function downloadPdfToTmp(url: string, baseName: string): Promise<s
   try {
     console.log(`[downloadPdfToTmp] Starting download: ${url.substring(0, 100)}...`);
     const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timeoutId);
-    
     if (!res.ok) {
       console.error(`[downloadPdfToTmp] Download failed with status ${res.status}`);
       throw new Error(`Failed to download PDF: ${res.status}`);
@@ -57,6 +55,7 @@ export async function downloadPdfToTmp(url: string, baseName: string): Promise<s
     
     console.log(`[downloadPdfToTmp] Fetching arrayBuffer...`);
     const buf = Buffer.from(await res.arrayBuffer());
+    clearTimeout(timeoutId);
     console.log(`[downloadPdfToTmp] Writing ${buf.length} bytes to ${target}`);
     await fs.promises.writeFile(target, buf);
     console.log(`[downloadPdfToTmp] Successfully saved PDF`);

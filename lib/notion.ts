@@ -1,8 +1,10 @@
 import { Client } from "@notionhq/client";
 import { env } from "@/lib/env";
 import { tryParseMonth } from "@/lib/intent_utils";
+import { createNotionFetch } from "@/lib/notion-fetch";
 
-const notion = new Client({ auth: env.NOTION_API_KEY });
+const notion = new Client({ auth: env.NOTION_API_KEY, fetch: createNotionFetch() as any, timeoutMs: 60000 });
+const titleCache = new Map<string, { expires: number; value: Promise<string | null> }>();
 
 export type ClientRecord = {
   id: string;
@@ -18,6 +20,15 @@ export type ClientRecord = {
 
 // Fetch the title of a related page (first title property found)
 async function getRelatedPageTitle(pageId: string): Promise<string | null> {
+  const cached = titleCache.get(pageId);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  const value = retrieveRelatedPageTitle(pageId);
+  titleCache.set(pageId, { expires: Date.now() + 300000, value });
+  if (titleCache.size > 1000) titleCache.delete(titleCache.keys().next().value!);
+  return value;
+}
+
+async function retrieveRelatedPageTitle(pageId: string): Promise<string | null> {
   try {
     const relPage: any = await notion.pages.retrieve({ page_id: pageId });
     const props = relPage?.properties || {};
@@ -427,7 +438,7 @@ export async function getMonthlyRecapLinks(params: {
 }): Promise<{ pdfUrl: string | null; lookerUrl: string | null } | null> {
   // Find inline database on the Monthly Recaps parent page
   const parentPageId = env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID;
-  const dbId = await findInlineDatabaseIdOnPage(parentPageId);
+  const dbId = env.NOTION_MONTHLY_RECAPS_DB_ID || await findInlineDatabaseIdOnPage(parentPageId);
   if (!dbId) {
     console.log(`[getMonthlyRecapLinks] Could not find inline database on parent page ${parentPageId}`);
     return null;
@@ -541,7 +552,7 @@ export async function getMonthlyRecapLinks(params: {
 // List distinct recap month labels from the Monthly Recaps inline database
 export async function listAvailableRecapMonths(): Promise<string[]> {
   const parentPageId = env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID;
-  const dbId = await findInlineDatabaseIdOnPage(parentPageId);
+  const dbId = env.NOTION_MONTHLY_RECAPS_DB_ID || await findInlineDatabaseIdOnPage(parentPageId);
   if (!dbId) {
     console.log(`[listAvailableRecapMonths] Could not find inline database on parent page ${parentPageId}`);
     return [];
@@ -606,65 +617,93 @@ export type RecapJobDescriptor = {
   descriptor: string;
 };
 
-// List recap rows for a given month label
-export async function listRecapsByMonth(monthLabel: string): Promise<RecapJobDescriptor[]> {
-  const parentPageId = env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID;
-  const dbId = await findInlineDatabaseIdOnPage(parentPageId);
-  if (!dbId) {
-    console.log(`[listRecapsByMonth] Could not find inline database on parent page ${parentPageId}`);
-    return [];
+// Build a server-side filter using the actual Notion property type.
+async function recapMonthFilter(dbId: string, monthLabel: string): Promise<any> {
+  const db: any = await notion.databases.retrieve({ database_id: dbId });
+  const prop = db.properties?.["Recap Month"];
+  const property = "Recap Month";
+  switch (prop?.type) {
+    case "select": return { property, select: { equals: monthLabel } };
+    case "multi_select": return { property, multi_select: { contains: monthLabel } };
+    case "title": return { property, title: { equals: monthLabel } };
+    case "rich_text": return { property, rich_text: { equals: monthLabel } };
+    case "formula": return { property, formula: { string: { equals: monthLabel } } };
+    default: return undefined; // Retain the client-side check for other property types.
   }
+}
 
+async function recapDescriptor(page: any, monthLabel: string): Promise<RecapJobDescriptor | null> {
+  const props = page.properties;
+  const month = getMonthLabelFromProperty(props?.["Recap Month"]) || getFirstTitleFromProperties({ RM: props?.["Recap Month"] });
+  if ((month || "").trim() !== monthLabel.trim() || page.archived || page.in_trash) return null;
+  let communities: string[];
+  if (props?.Community?.type === "relation") {
+    communities = await getRelatedPageTitlesFromRelationProperty(props.Community);
+  } else {
+    const raw = getPlainText(props?.Community) || getTitle(props?.Community);
+    communities = parseMultipleCommunities(raw);
+    if (!communities.length && raw) communities = [raw];
+  }
+  communities = communities.map(c => c.trim()).filter(Boolean);
+  if (!communities.length) return null;
+  const files = getAllFilesFromProperty(props?.["PDF To Attach"] || props?.PDF);
+  const pdfUrls = files.map(f => f.url).filter(Boolean);
+  const lookerUrl = getUrlOrText(props?.["Looker Studio Link (From Community)"]) || null;
+  return { rowId: page.id, communities, pdfUrls, lookerUrl,
+    descriptor: `${communities.join(", ")} — ${pdfUrls.length} PDF${pdfUrls.length === 1 ? "" : "s"}${lookerUrl ? " + Looker" : ""}` };
+}
+
+export async function listRecapsByMonth(monthLabel: string): Promise<RecapJobDescriptor[]> {
+  const dbId = env.NOTION_MONTHLY_RECAPS_DB_ID || await findInlineDatabaseIdOnPage(env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID);
+  if (!dbId) throw new Error("Monthly Recaps database not found");
+  const filter = await recapMonthFilter(dbId, monthLabel.trim());
   const out: RecapJobDescriptor[] = [];
-  let cursor: string | undefined = undefined;
-  let pageCount = 0;
-
-  console.log(`[listRecapsByMonth] Fetching recaps for month: "${monthLabel}"`);
-
+  let cursor: string | undefined;
   do {
-    const res = await notion.databases.query({ 
-      database_id: dbId, 
-      page_size: 100,
-      start_cursor: cursor 
-    });
-    
-    pageCount++;
-    console.log(`[listRecapsByMonth] Page ${pageCount}, found ${res.results.length} rows`);
-
-    for (const page of res.results as any[]) {
-      const props = page.properties;
-
-      // Month match
-      const month = getMonthLabelFromProperty(props?.["Recap Month"]) || getFirstTitleFromProperties({ RM: props?.["Recap Month"] });
-      if ((month || "").trim() !== monthLabel.trim()) continue;
-
-      // Communities
-      let communities: string[] = [];
-      if (props?.Community?.type === "relation" && Array.isArray(props.Community.relation) && props.Community.relation.length > 0) {
-        communities = await getRelatedPageTitlesFromRelationProperty(props.Community);
-      } else {
-        const communityRaw = getPlainText(props?.Community) || getTitle(props?.Community);
-        communities = parseMultipleCommunities(communityRaw);
-        if (communities.length === 0 && communityRaw) communities = [communityRaw];
-      }
-      communities = communities.map(c => c.trim()).filter(Boolean);
-      if (communities.length === 0) continue;
-
-      // PDFs
-      const pdfProp = props?.["PDF To Attach"] || props?.PDF;
-      const files = getAllFilesFromProperty(pdfProp);
-      const pdfUrls = files.map(f => f.url).filter(Boolean);
-
-      // Looker URL
-      const lookerUrl = getUrlOrText(props?.["Looker Studio Link (From Community)"]) || null;
-
-      const descriptor = `${communities.join(", ")} — ${pdfUrls.length} PDF${pdfUrls.length === 1 ? "" : "s"}${lookerUrl ? " + Looker" : ""}`;
-      out.push({ rowId: page.id as string, communities, pdfUrls, lookerUrl, descriptor });
+    const res = await notion.databases.query({ database_id: dbId, page_size: 25, start_cursor: cursor, filter });
+    for (const page of res.results) {
+      const row = await recapDescriptor(page, monthLabel);
+      if (row) out.push(row);
     }
     cursor = res.next_cursor || undefined;
   } while (cursor);
+  return out;
+}
 
-  console.log(`[listRecapsByMonth] Found ${out.length} matching recaps total.`);
+// A run already has its selected row IDs: retrieve those pages directly rather
+// than querying and expanding the entire monthly database again.
+export async function getRecapsByIds(ids: string[], monthLabel: string): Promise<RecapJobDescriptor[]> {
+  const dbId = env.NOTION_MONTHLY_RECAPS_DB_ID || await findInlineDatabaseIdOnPage(env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID);
+  if (!dbId) throw new Error("Monthly Recaps database not found");
+  const rows: RecapJobDescriptor[] = [];
+  for (const pageId of ids) {
+    const page: any = await notion.pages.retrieve({ page_id: pageId });
+    const parentId = page.parent?.database_id;
+    if (!parentId || parentId.replace(/-/g, "") !== dbId.replace(/-/g, "")) throw new Error("Selected recap is outside the Monthly Recaps database");
+    const row = await recapDescriptor(page, monthLabel);
+    if (!row) throw new Error("A selected recap no longer matches this month or has no community. Reload the list.");
+    rows.push(row);
+  }
+  return rows;
+}
+
+// Resolve display names with one client-table scan instead of one scan per recap.
+export async function clientNamesForCommunities(names: string[]): Promise<Map<string, string>> {
+  const wanted = new Set(names.map(n => n.trim().toLowerCase()));
+  const out = new Map<string, string>();
+  let cursor: string | undefined;
+  do {
+    const res = await notion.databases.query({ database_id: env.NOTION_CLIENTS_DB_ID, page_size: 50, start_cursor: cursor });
+    for (const page of res.results as any[]) {
+      const props = page.properties;
+      const community = getTitle(props?.Community) || getPlainText(props?.Community);
+      if (!community || !wanted.has(community.toLowerCase())) continue;
+      let client = getPlainText(props?.Client) || getTitle(props?.Client);
+      if (!client && props?.Client?.type === "relation" && props.Client.relation?.[0]) client = await getRelatedPageTitle(props.Client.relation[0].id);
+      if (client) out.set(community.toLowerCase(), client);
+    }
+    cursor = res.next_cursor || undefined;
+  } while (cursor);
   return out;
 }
 

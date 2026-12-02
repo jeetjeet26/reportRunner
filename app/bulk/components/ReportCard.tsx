@@ -10,6 +10,8 @@ type Props = {
     phase?: string;
     markdown?: string;
     error?: string;
+    postStatus?: "posting" | "posted" | "post_error";
+    postError?: string;
   };
   onChangeMarkdown?: (jobId: string, next: string) => void;
   notionPageId?: string; // Monthly Recaps row id
@@ -87,6 +89,7 @@ export default function ReportCard({ state, onChangeMarkdown, notionPageId }: Pr
       {state.error && (
         <div style={{ color: "#b00020", marginTop: 4 }}>Error: {state.error}</div>
       )}
+      {state.postError && <div role="alert" style={{ color: "#b00020", marginTop: 4 }}>Report ready, but posting was not confirmed: {state.postError}</div>}
       {state.markdown && (
         <div style={{ marginTop: 8 }}>
           <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>

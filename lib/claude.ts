@@ -37,7 +37,7 @@ async function extractPdfText(pdfPath: string): Promise<string> {
 
 async function callClaudeExtract(promptSystem: string, promptUser: string, pdfPath: string): Promise<ClaudeResponse> {
   const pdfText = await extractPdfText(pdfPath);
-  const model = env.ANTHROPIC_MODEL ?? "claude-sonnet-4-5";
+  const model = env.ANTHROPIC_MODEL;
   const body = {
     model,
     max_tokens: 4000,
@@ -69,14 +69,13 @@ async function callClaudeExtract(promptSystem: string, promptUser: string, pdfPa
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
-    
     if (!resp.ok) {
       const msg = await resp.text().catch(() => resp.statusText);
       console.error(`[callClaudeExtract] API error: ${resp.status} ${msg}`);
       throw new Error(`Anthropic extract failed: ${resp.status} ${msg}`);
     }
     const json: any = await resp.json();
+    clearTimeout(timeoutId);
     const parts: any[] = json?.content || [];
     const text = parts.map((p: any) => (p.type === "text" ? p.text : "")).join("").trim();
     console.log(`[callClaudeExtract] Successfully extracted ${text.length} chars`);
@@ -217,7 +216,7 @@ export async function draftMarkdownReport({
 }) {
   const sys = draftingSystem();
   const usr = draftingUser(contextPacketJson, extractionJson);
-  const model = env.ANTHROPIC_MODEL ?? "claude-sonnet-4-5";
+  const model = env.ANTHROPIC_MODEL;
   const body = {
     model,
     max_tokens: 4000,
@@ -245,14 +244,13 @@ export async function draftMarkdownReport({
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
-    
     if (!resp.ok) {
       const msg = await resp.text().catch(() => resp.statusText);
       console.error(`[draftMarkdownReport] API error: ${resp.status} ${msg}`);
       throw new Error(`Anthropic draft failed: ${resp.status} ${msg}`);
     }
     const json: any = await resp.json();
+    clearTimeout(timeoutId);
     const parts: any[] = json?.content || [];
     const text = parts.map((p: any) => (p.type === "text" ? p.text : "")).join("").trim();
     console.log(`[draftMarkdownReport] Successfully drafted ${text.length} chars`);
