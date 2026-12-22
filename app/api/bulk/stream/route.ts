@@ -1,9 +1,10 @@
 export const runtime = "nodejs";
 
 import { NextRequest } from "next/server";
+import { reviewReport } from "@/lib/report-review";
 import { env } from "@/lib/env";
 import { getRecapsByIds, fetchClientByExactCommunity, fetchClientByExactTitle, matchPdfToCommunity, postMarkdownAsBlocksToPage } from "@/lib/notion";
-import { normalizeChannels, filterExtractionByAllowedChannels } from "@/lib/channels";
+import { normalizeChannels, reportScope, filterExtractionByAllowedChannels } from "@/lib/channels";
 import { downloadPdfToTmp, isDirectPdfUrl } from "@/lib/pdf";
 import { extractFromPdfToJson, draftMarkdownReport } from "@/lib/claude";
 import { gateChannelsInMarkdown, polishNarrativeReport } from "@/lib/formatting";
@@ -97,13 +98,14 @@ export async function GET(req: NextRequest) {
           await send("job_phase", { jobId, phase: "Finding client" });
 
           // Resolve clients and allowed channels
-          const clientRecords = [] as Array<{ name: string; allowed: string[]; looker: string | null; clientPropStatus: string; trackStatus: string; lookerStatus: string; cam: string | null; }>;
+          const clientRecords = [] as Array<{ name: string; allowed: string[]; tracking?: string[]; looker: string | null; clientPropStatus: string; trackStatus: string; lookerStatus: string; cam: string | null; }>;
           for (const community of communities) {
             const rec = await fetchClientByExactCommunity(community).catch(() => null);
             if (rec) {
               clientRecords.push({
                 name: rec.community || community,
                 allowed: normalizeChannels(rec.platforms_channels),
+                tracking: rec.tracking_channels,
                 looker: rec.looker_report_url,
                 clientPropStatus: rec.client_property_status,
                 trackStatus: rec.tracking_review_status,
@@ -117,6 +119,7 @@ export async function GET(req: NextRequest) {
               clientRecords.push({
                 name: byTitle.client,
                 allowed: normalizeChannels(byTitle.platforms_channels),
+                tracking: byTitle.tracking_channels,
                 looker: byTitle.looker_report_url,
                 clientPropStatus: byTitle.client_property_status,
                 trackStatus: byTitle.tracking_review_status,
@@ -128,13 +131,8 @@ export async function GET(req: NextRequest) {
             }
           }
 
-          // Aggregate allowed channels (intersection, fallback to union)
-          const sets = clientRecords.map(c => new Set(c.allowed));
-          let allowed_channels: string[] = [];
-          if (sets.length > 0) {
-            const inter = Array.from(sets[0]).filter(x => sets.every(s => s.has(x)));
-            allowed_channels = inter.length > 0 ? inter : Array.from(new Set(clientRecords.flatMap(c => c.allowed)));
-          }
+          // Gate each PDF by its own community before building the overall view.
+          const mappingWarnings = new Set<string>();
 
           await send("job_phase", { jobId, phase: "Locating PDF" });
 
@@ -201,6 +199,7 @@ export async function GET(req: NextRequest) {
               continue;
             }
             // Fallback: position-based when counts align
+            if (multipleCommunities) mappingWarnings.add("Check PDF assignment for " + community + " before posting.");
             if (candidateUrls.length === communities.length) {
               const pos = candidateUrls[i] ? [candidateUrls[i]] : [];
               if (pos.length > 0) {
@@ -212,6 +211,15 @@ export async function GET(req: NextRequest) {
             communityToUrls.set(community, [...candidateUrls]);
           }
 
+          if (!multipleCommunities && communities.length === 1) {
+            communityToUrls.set(communities[0], [...new Set(candidateUrls)]);
+          }
+          if (multipleCommunities) {
+            const assigned = [...communityToUrls.values()].flat();
+            if (new Set(assigned).size !== assigned.length || candidateUrls.some(url => !assigned.includes(url))) {
+              mappingWarnings.add("Check shared or unmatched PDFs before posting.");
+            }
+          }
           // Download all unique PDFs once, skipping local pseudo-urls
           const uniqueUrls = Array.from(new Set(candidateUrls));
           const urlToTmpPath = new Map<string, string>();
@@ -243,22 +251,34 @@ export async function GET(req: NextRequest) {
             console.log(`[runJob ${jobId}] Starting extraction for ${communities.length} communities`);
 
             // Extract per community, merging within each community
+            const expandScope = !multipleCommunities || !mappingWarnings.size;
             const perCommunity: Array<{ community: string; extraction: any }> = [];
             for (const community of communities) {
               if (cancelled) return;
               const urls = communityToUrls.get(community) || uniqueUrls;
               const extractions: any[] = [];
+              const record = clientRecords[perCommunity.length];
+              const configured = record.allowed;
               console.log(`[runJob ${jobId}] Extracting for community: ${community} (${urls.length} PDFs)`);
               for (const u of urls) {
                 const p = urlToTmpPath.get(u)!;
                 console.log(`[runJob ${jobId}] Extracting from: ${p}`);
-                const extracted = await extractFromPdfToJson({ clientName: clientRecords[0]?.name || communities[0], monthLabel: month, pdfLocalPath: p });
+                const extracted = await extractFromPdfToJson({
+                  clientName: community, monthLabel: month, pdfLocalPath: p,
+                  onPdfText: text => {
+                    if (!expandScope) return configured;
+                    const scope = reportScope(configured, record.tracking ?? [], text);
+                    for (const note of scope.warnings) mappingWarnings.add(community + " — " + note);
+                    record.allowed = [...new Set([...record.allowed, ...scope.allowed])];
+                    return scope.allowed;
+                  },
+                });
                 console.log(`[runJob ${jobId}] Extraction complete`);
                 extractions.push(extracted);
               }
               // Merge extraction objects for this community
               const merged: Record<string, any> = {};
-              const keys = ["site","google_ads","meta_ads","linkedin","email_marketing","ils","anomalies","data_quality","top_keywords_or_creatives"];
+              const keys = ["site","seo","youtube","geofencing","google_ads","meta_ads","linkedin","email_marketing","ils","anomalies","data_quality","top_keywords_or_creatives"];
               for (const key of keys) {
                 const vals = extractions.map(e => (e as any)[key]).filter(Boolean);
                 if (vals.length === 0) continue;
@@ -266,17 +286,26 @@ export async function GET(req: NextRequest) {
                   merged[key] = Array.from(new Set(vals.flat())).slice(0, 50);
                 } else {
                   const summaries = vals.flatMap((v: any) => Array.isArray(v?.summary) ? v.summary : []).slice(0, 20);
-                  // choose first non-empty KPIs for per-community
-                  const kpis = vals.find((v: any) => v?.kpis)?.kpis;
+                  const kpis: Record<string, number | null> = Object.create(null);
+                  for (const value of vals) {
+                    for (const [k, v] of Object.entries(value.kpis ?? {})) {
+                      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+                      if (k in kpis && kpis[k] !== v) {
+                        mappingWarnings.add(community + " — conflicting " + key + " " + k + " in PDFs.");
+                        kpis[k] = null;
+                      } else kpis[k] = v;
+                    }
+                  }
                   merged[key] = { ...(kpis ? { kpis } : {}), ...(summaries.length ? { summary: summaries } : {}) };
                 }
               }
-              perCommunity.push({ community, extraction: merged });
+              const allowed = clientRecords[perCommunity.length].allowed;
+              perCommunity.push({ community, extraction: filterExtractionByAllowedChannels(merged, allowed) });
             }
 
             // Aggregate combined high-level view across communities
             const combined: Record<string, any> = {};
-            const sectionKeys = ["site","google_ads","meta_ads","linkedin","email_marketing","ils"] as const;
+            const sectionKeys = ["site","seo","youtube","geofencing","google_ads","meta_ads","linkedin","email_marketing","ils"] as const;
             const arrayKeys = ["anomalies","data_quality","top_keywords_or_creatives"] as const;
 
             // Arrays: union/dedupe
@@ -287,39 +316,26 @@ export async function GET(req: NextRequest) {
               }
             }
 
-            // Sections: average KPIs, union summaries
+            // Do not average rates, counts or costs across communities. Raw
+            // community figures remain available in per_community below.
             for (const skey of sectionKeys) {
               const sections = perCommunity.map(pc => pc.extraction[skey]).filter(Boolean);
               if (sections.length === 0) continue;
               const summaries = sections.flatMap((s: any) => Array.isArray(s?.summary) ? s.summary : []);
-              const kpiMaps = sections.map((s: any) => s?.kpis).filter(Boolean);
-              const aggKpis: Record<string, number> = {};
-              const counts: Record<string, number> = {};
-              for (const km of kpiMaps) {
-                for (const [k, v] of Object.entries(km as Record<string, any>)) {
-                  if (typeof v === "number" && isFinite(v)) {
-                    aggKpis[k] = (aggKpis[k] ?? 0) + v;
-                    counts[k] = (counts[k] ?? 0) + 1;
-                  }
-                }
-              }
-              const avgKpis: Record<string, number> = {};
-              for (const [k, sum] of Object.entries(aggKpis)) {
-                const c = counts[k] || 1;
-                avgKpis[k] = sum / c;
-              }
               const sectionObj: any = {};
-              if (Object.keys(avgKpis).length > 0) sectionObj.kpis = avgKpis;
+              if (sections.length === 1 && sections[0].kpis) sectionObj.kpis = sections[0].kpis;
               if (summaries.length > 0) sectionObj.summary = Array.from(new Set(summaries)).slice(0, 20);
               if (Object.keys(sectionObj).length > 0) combined[skey] = sectionObj;
             }
 
+            const allowed_channels = Array.from(new Set(clientRecords.flatMap(c => c.allowed)));
             const filtered = filterExtractionByAllowedChannels(combined, allowed_channels);
 
             // Also prepare per-community filtered sections for Community Highlights mode
-            const perCommunityFiltered = perCommunity.map(pc => ({
+            const perCommunityFiltered = perCommunity.map((pc, index) => ({
               community: pc.community,
-              sections: filterExtractionByAllowedChannels(pc.extraction, allowed_channels),
+              allowed_channels: clientRecords[index].allowed,
+              sections: pc.extraction,
             }));
 
             await send("job_phase", { jobId, phase: "Drafting" });
@@ -332,8 +348,7 @@ export async function GET(req: NextRequest) {
               allowed_channels,
               multi_community: multipleCommunities,
               suppress_property_sections: multipleCommunities,
-              // Enable Community Highlights mode when more than one PDF is used in generation
-              community_highlights_mode: uniqueUrls.length > 1,
+              community_highlights_mode: multipleCommunities,
               per_community: perCommunityFiltered,
             };
 
@@ -344,7 +359,12 @@ export async function GET(req: NextRequest) {
             markdown = polishNarrativeReport(markdown);
 
             console.log(`[runJob ${jobId}] Sending result (${markdown.length} chars)`);
-            await send("job_result", { jobId, markdown });
+            if (!markdown.trim()) throw new Error("Empty draft after service filtering. Review the PDF and service list.");
+            const reviewed = reviewReport(markdown, month, perCommunityFiltered);
+            const warnings = [...mappingWarnings, ...reviewed.warnings];
+            markdown = reviewed.markdown;
+            await send("job_result", { jobId, markdown, warnings });
+            if (warnings.length) return; // Editable draft remains available for manual review.
 
             // Auto-post to Notion
             await send("job_phase", { jobId, phase: "Posting to Notion" });

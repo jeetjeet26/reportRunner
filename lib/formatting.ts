@@ -1,13 +1,4 @@
-// Markdown post-processing for narrative reports
-
-const channelKeywords: Record<string, string[]> = {
-  "Google Ads": ["google ads", "paid search", "ppc", "adwords", "search advertising"],
-  "Meta Ads": ["meta ads", "facebook ads", "instagram ads", "meta advertising"],
-  "LinkedIn": ["linkedin", "linkedin ads", "paid linkedin"],
-  "Email Marketing": ["email marketing", "email campaign"],
-  "ILS/Listing Sites": ["ils", "listing sites", "apartment guide", "apartments.com"],
-  "Google Analytics": ["google analytics", "organic", "direct traffic", "referral"],
-};
+import { CHANNEL_NAMES, mentionsChannel } from "@/lib/channels";
 
 /**
  * Remove channel sections not included in allowedChannels.
@@ -27,27 +18,10 @@ export function gateChannelsInMarkdown(markdown: string, allowedChannels: string
     if (line.match(/^###\s+/)) {
       const headerText = line.replace(/^###\s+/, "").toLowerCase();
       
-      // Determine if this header looks like a channel header at all
-      const allKeywords = Object.values(channelKeywords).flat();
-      const isChannelLike = allKeywords.some(keyword => headerText.includes(keyword));
-
-      // Check if this header corresponds to an allowed channel
-      let isAllowedChannel = false;
-      for (const allowedChannel of allowedChannels) {
-        const keywords = channelKeywords[allowedChannel] || [allowedChannel.toLowerCase()];
-        if (keywords.some(keyword => headerText.includes(keyword))) {
-          isAllowedChannel = true;
-          break;
-        }
-      }
-
-      const shouldSkipChannelSection = isChannelLike && !isAllowedChannel;
-      skipUntilNextSection = shouldSkipChannelSection;
-
-      if (!shouldSkipChannelSection) {
-        result.push(line);
-      }
-    } 
+      const channels = CHANNEL_NAMES.filter(c => mentionsChannel(headerText, c));
+      skipUntilNextSection = channels.some(c => !allowedChannels.includes(c));
+      if (!skipUntilNextSection) result.push(line);
+    }
     // Check if we've reached a new major section (## header) or another ### header
     else if (line.match(/^##\s+/) || (i > 0 && line.match(/^###\s+/))) {
       skipUntilNextSection = false;

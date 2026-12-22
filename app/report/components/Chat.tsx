@@ -123,6 +123,7 @@ export default function Chat() {
             try {
               const data = JSON.parse(String(ev.data || "{}"));
               setResult(data);
+              setPdfUrl("");
               if (data?.markdown_report) setEditedMarkdown(String(data.markdown_report));
               setPill("Done");
               setStatus(null);
@@ -133,16 +134,16 @@ export default function Chat() {
 
           // Handle server-sent error messages and network errors
           src.addEventListener("error", (ev: any) => {
-            // This catches both custom error events and connection errors
-            try {
-              const maybeData = (ev && ev.data) ? String(ev.data) : "";
-              if (maybeData) setError(maybeData);
-              else setError("Streaming failed");
-            } catch {
-              setError("Streaming failed");
-            }
             cleanup();
-            reject(new Error("SSE error"));
+            // A report error is a final answer. Do not retry a rejected selection via POST.
+            if (ev?.data) {
+              setError(String(ev.data));
+              setStatus(null);
+              setPill(null);
+              resolve();
+            } else {
+              reject(new Error("Streaming failed"));
+            }
           });
         });
       };
@@ -175,6 +176,7 @@ export default function Chat() {
       if (data?.extraction_json && !data?.markdown_report) setPill("Drafting");
       else setPill("Done");
       setResult(data);
+      setPdfUrl("");
       if (data?.markdown_report) setEditedMarkdown(String(data.markdown_report));
       setStatus(null);
     } catch (err: any) {
@@ -196,7 +198,10 @@ export default function Chat() {
       <form onSubmit={submitPrompt} style={{ display: "flex", gap: 8, alignItems: "center" }}>
         <input
           value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={(e) => {
+            setPrompt(e.target.value);
+            setPdfUrl("");
+          }}
           placeholder="e.g., Write analytics report for Acme Midtown for July 2025"
           style={{ flex: 1, padding: 10, border: "1px solid #ddd", borderRadius: 8 }}
         />
@@ -272,6 +277,11 @@ export default function Chat() {
               <pre style={{ whiteSpace: "pre-wrap", background: "#f8fafc", padding: 12, borderRadius: 8 }}>
 {JSON.stringify(result.extraction_json, null, 2)}
               </pre>
+            </div>
+          )}
+          {result.review_warnings?.length > 0 && (
+            <div role="alert"><strong>Review before sharing</strong>
+              <ul>{result.review_warnings.map((warning: string) => <li key={warning}>{warning}</li>)}</ul>
             </div>
           )}
           {result.markdown_report && (

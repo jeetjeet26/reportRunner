@@ -1,10 +1,11 @@
+import { reviewReport } from "@/lib/report-review";
 export const runtime = "nodejs";
 
 import { NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { parseIntent } from "@/lib/intent";
 import { fetchClientByExactTitle, fetchClientByExactCommunity, findFirstPdfUrlFromPage, findMonthlyRecapPageId, getMonthlyRecapLinks } from "@/lib/notion";
-import { normalizeChannels, filterExtractionByAllowedChannels } from "@/lib/channels";
+import { normalizeChannels, reportScope, filterExtractionByAllowedChannels } from "@/lib/channels";
 import { downloadPdfToTmp, isDirectPdfUrl } from "@/lib/pdf";
 import { extractFromPdfToJson, draftMarkdownReport } from "@/lib/claude";
 import { gateChannelsInMarkdown, generateNarrativeContext, polishNarrativeReport } from "@/lib/formatting";
@@ -54,7 +55,8 @@ export async function GET(req: NextRequest) {
         return;
       }
 
-      const allowed_channels = normalizeChannels(client.platforms_channels);
+      let allowed_channels = normalizeChannels(client.platforms_channels);
+      let scopeWarnings: string[] = [];
       await send("client", {
         client: {
           client_name: client.client,
@@ -84,7 +86,7 @@ export async function GET(req: NextRequest) {
           return;
         }
       } else {
-        const links = await getMonthlyRecapLinks({ communityName: nameForMonthly, monthLabel: intent.month_label as string }).catch(() => null);
+        const links = await getMonthlyRecapLinks({ communityName: nameForMonthly, monthLabel: intent.month_label as string });
         if (links) {
           if (links.pdfUrl && await isDirectPdfUrl(links.pdfUrl)) {
             pdfUrl = links.pdfUrl;
@@ -131,38 +133,41 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      const pdf_local_path = await downloadPdfToTmp(pdfUrl as string, `${client.client}-${intent.month}`);
-      logEvent("pdf_located");
-
-      await send("phase", "Extracting");
+      let pdf_local_path: string | undefined;
       let extraction_json: unknown = null;
       try {
+        pdf_local_path = await downloadPdfToTmp(pdfUrl, `${client.client}-${intent.month}`);
+        logEvent("pdf_located");
+        await send("phase", "Extracting");
         logEvent("extraction_started");
         extraction_json = await extractFromPdfToJson({
           clientName: client.client,
           monthLabel: intent.month_label as string,
           pdfLocalPath: pdf_local_path,
+          onPdfText: text => {
+            const scope = reportScope(client.platforms_channels, client.tracking_channels ?? [], text);
+            allowed_channels = scope.allowed;
+            scopeWarnings = scope.warnings;
+            return allowed_channels;
+          },
         });
         extraction_json = filterExtractionByAllowedChannels(extraction_json as any, allowed_channels);
         await send("extraction_json", extraction_json);
         logEvent("extraction_completed");
       } catch (e: any) {
         const msg = String(e?.message || "");
-        if (msg.includes("invalid JSON")) {
-          await send("error", "The extraction output was invalid JSON. Retrying once with stricter validation.");
-          await writer.close();
-          return;
-        }
-        await send("error", `Extraction failed: ${msg}`);
-        await writer.close();
-        return;
+        throw new Error(msg.includes("invalid JSON")
+          ? "The PDF extraction failed validation after retrying. Review the PDF and retry."
+          : `Extraction failed: ${msg}`);
+      } finally {
+        if (pdf_local_path) await fs.promises.unlink(pdf_local_path).catch(() => {});
       }
 
       await send("phase", "Drafting");
-      
+
       // Generate narrative insights from extraction data
       const narrativeContext = generateNarrativeContext(extraction_json);
-      
+
       const contextPacket = {
         client_name: client.client,
         community: client.community,
@@ -174,7 +179,6 @@ export async function GET(req: NextRequest) {
         looker_report_url: client.looker_report_url,
         allowed_channels,
         client_account_manager: client.client_account_manager,
-        pdf_local_path,
         // Add narrative hints to help Claude write better
         narrative_wins: narrativeContext.wins,
         narrative_opportunities: narrativeContext.opportunities,
@@ -198,13 +202,14 @@ export async function GET(req: NextRequest) {
         markdown_report = null;
       }
 
-      try {
-        if (pdf_local_path && fs.existsSync(pdf_local_path)) {
-          await fs.promises.unlink(pdf_local_path);
-          logEvent("cleanup_completed");
-        }
-      } catch {}
-
+      if (!markdown_report) {
+        await send("error", "Unable to draft a complete report. Check the PDF and retry.");
+        await writer.close();
+        return;
+      }
+      const reviewed = reviewReport(markdown_report, intent.month as string, [
+        { community: nameForMonthly, allowed_channels, sections: extraction_json ?? {} }
+      ]);
       await send("result", {
         ok: true,
         client: {
@@ -220,7 +225,8 @@ export async function GET(req: NextRequest) {
         month: intent.month,
         month_label: intent.month_label,
         extraction_json,
-        markdown_report,
+        markdown_report: reviewed.markdown,
+        review_warnings: [...scopeWarnings, ...reviewed.warnings],
       });
       await writer.close();
     } catch (err: any) {

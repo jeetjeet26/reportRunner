@@ -20,6 +20,7 @@ type JobState = {
   phase?: string;
   markdown?: string;
   error?: string;
+  warnings?: string[];
   postStatus?: "posting" | "posted" | "post_error";
   postError?: string;
 };
@@ -148,7 +149,10 @@ export default function BulkRunner() {
     es.addEventListener("job_result", (e: MessageEvent) => {
       touch();
       const data = JSON.parse((e as MessageEvent).data);
-      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), status: "done", markdown: data.markdown, postStatus: "posting" } }));
+      setJobs(prev => ({ ...prev, [data.jobId]: { ...(prev[data.jobId] || { jobId: data.jobId, label: prev[data.jobId]?.label || "" }), status: "done", markdown: data.markdown,
+        warnings: data.warnings,
+        phase: data.warnings?.length ? "Review needed" : "Posting to Notion",
+        postStatus: data.warnings?.length ? undefined : "posting" } }));
     });
     es.addEventListener("job_posted", (e: MessageEvent) => {
       touch();

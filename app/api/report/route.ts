@@ -1,10 +1,11 @@
+import { reviewReport } from "@/lib/report-review";
 export const runtime = "nodejs";
 
 import { NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { parseIntent } from "@/lib/intent";
 import { fetchClientByExactTitle, fetchClientByExactCommunity, findMonthlyRecapPageId, findFirstPdfUrlFromPage, getMonthlyRecapLinks } from "@/lib/notion";
-import { normalizeChannels, filterExtractionByAllowedChannels } from "@/lib/channels";
+import { normalizeChannels, reportScope, filterExtractionByAllowedChannels } from "@/lib/channels";
 import { downloadPdfToTmp, isDirectPdfUrl } from "@/lib/pdf";
 import { extractFromPdfToJson, draftMarkdownReport } from "@/lib/claude";
 import { gateChannelsInMarkdown } from "@/lib/formatting";
@@ -27,7 +28,7 @@ export async function POST(_req: NextRequest) {
 
   // intent.client (name token) and intent.month exist here. Try Client first, then Community.
   const nameToken = intent.client as string;
-  let client: any = null;
+  let client;
   let matchedByCommunity = false;
   try {
     // Try matching by Community first because that column may be a relation
@@ -50,8 +51,9 @@ export async function POST(_req: NextRequest) {
     );
   }
 
-  const allowed_channels = normalizeChannels(client.platforms_channels);
-  
+  let allowed_channels = normalizeChannels(client.platforms_channels);
+  let scopeWarnings: string[] = [];
+
   // Locate monthly recap page and first PDF, unless overridden
   // Use Client title if matched by client; otherwise use Community name for monthly recap lookup
   const nameForMonthly = matchedByCommunity ? (client.community || nameToken) : client.client;
@@ -68,7 +70,12 @@ export async function POST(_req: NextRequest) {
     }
   } else {
     // Prefer Monthly Recaps database when available
-    const links = await getMonthlyRecapLinks({ communityName: nameForMonthly, monthLabel: intent.month_label as string }).catch(() => null);
+    let links;
+    try {
+      links = await getMonthlyRecapLinks({ communityName: nameForMonthly, monthLabel: intent.month_label as string });
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : "Monthly PDF lookup failed." }, { status: 502 });
+    }
     if (links) {
       if (links.pdfUrl && await isDirectPdfUrl(links.pdfUrl)) {
         pdfUrl = links.pdfUrl;
@@ -131,17 +138,22 @@ export async function POST(_req: NextRequest) {
     }
   }
 
-  // Download to tmp and return context
-  const pdf_local_path = await downloadPdfToTmp(pdfUrl as string, `${client.client}-${intent.month}`);
-  logEvent("pdf_located");
-  // Extraction step (will throw until implemented)
+  let pdf_local_path: string | undefined;
   let extraction_json: unknown = null;
   try {
+    pdf_local_path = await downloadPdfToTmp(pdfUrl, `${client.client}-${intent.month}`);
+    logEvent("pdf_located");
     logEvent("extraction_started");
     extraction_json = await extractFromPdfToJson({
       clientName: client.client,
       monthLabel: intent.month_label as string,
       pdfLocalPath: pdf_local_path,
+      onPdfText: text => {
+        const scope = reportScope(client.platforms_channels, client.tracking_channels ?? [], text);
+        allowed_channels = scope.allowed;
+        scopeWarnings = scope.warnings;
+        return allowed_channels;
+      },
     });
     // Enforce channel allow-list on extraction payload
     extraction_json = filterExtractionByAllowedChannels(extraction_json as any, allowed_channels);
@@ -150,7 +162,7 @@ export async function POST(_req: NextRequest) {
     const msg = String(e?.message || "");
     if (msg.includes("invalid JSON")) {
       return new Response(
-        JSON.stringify({ error: "The extraction output was invalid JSON. Retrying once with stricter validation." }),
+        JSON.stringify({ error: "The PDF extraction failed validation after retrying. Review the PDF and retry." }),
         { status: 502, headers: { "content-type": "application/json" } }
       );
     }
@@ -158,6 +170,8 @@ export async function POST(_req: NextRequest) {
       status: 500,
       headers: { "content-type": "application/json" },
     });
+  } finally {
+    if (pdf_local_path) await fs.promises.unlink(pdf_local_path).catch(() => {});
   }
 
   // Assemble ContextPacket
@@ -172,7 +186,6 @@ export async function POST(_req: NextRequest) {
     looker_report_url: client.looker_report_url,
     allowed_channels,
     client_account_manager: client.client_account_manager,
-    pdf_local_path,
   };
 
   // Drafting
@@ -192,14 +205,12 @@ export async function POST(_req: NextRequest) {
     markdown_report = null;
   }
 
-  // Cleanup tmp
-  try {
-    if (pdf_local_path && fs.existsSync(pdf_local_path)) {
-      await fs.promises.unlink(pdf_local_path);
-      logEvent("cleanup_completed");
-    }
-  } catch {}
-
+  if (!markdown_report) {
+    return Response.json({error: "Unable to draft a complete report. Check the PDF and retry."}, {status:502});
+  }
+  const reviewed = reviewReport(markdown_report, intent.month as string, [
+      { community: nameForMonthly, allowed_channels, sections: extraction_json ?? {} }
+    ]);
   return new Response(
     JSON.stringify({
       ok: true,
@@ -216,7 +227,8 @@ export async function POST(_req: NextRequest) {
       month: intent.month,
       month_label: intent.month_label,
       extraction_json,
-      markdown_report,
+      markdown_report: reviewed.markdown,
+      review_warnings: [...scopeWarnings, ...reviewed.warnings],
     }),
     { status: 200, headers: { "content-type": "application/json" } }
   );

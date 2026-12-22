@@ -10,6 +10,7 @@ type Props = {
     phase?: string;
     markdown?: string;
     error?: string;
+    warnings?: string[];
     postStatus?: "posting" | "posted" | "post_error";
     postError?: string;
   };
@@ -88,6 +89,11 @@ export default function ReportCard({ state, onChangeMarkdown, notionPageId }: Pr
       </div>
       {state.error && (
         <div style={{ color: "#b00020", marginTop: 4 }}>Error: {state.error}</div>
+      )}
+      {!!state.warnings?.length && (
+        <div role="alert"><strong>Review before posting. Automatic posting skipped.</strong>
+          <ul>{state.warnings.map(w => <li key={w}>{w}</li>)}</ul>
+        </div>
       )}
       {state.postError && <div role="alert" style={{ color: "#b00020", marginTop: 4 }}>Report ready, but posting was not confirmed: {state.postError}</div>}
       {state.markdown && (

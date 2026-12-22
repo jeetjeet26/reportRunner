@@ -14,6 +14,7 @@ export type ClientRecord = {
   tracking_review_status: string;
   looker_review_status: string;
   looker_report_url: string | null;
+  tracking_channels?: string[];
   platforms_channels: string[]; // raw labels from Notion
   client_account_manager: string | null;
 };
@@ -250,6 +251,7 @@ export async function fetchClientByExactTitle(title: string): Promise<ClientReco
             looker_review_status,
             looker_report_url,
             platforms_channels,
+            tracking_channels: trackingChannels(props),
             client_account_manager,
           };
         }
@@ -300,6 +302,7 @@ export async function fetchClientByExactCommunity(communityName: string): Promis
     looker_review_status,
     looker_report_url,
     platforms_channels,
+    tracking_channels: trackingChannels(props),
     client_account_manager,
   };
 }
@@ -356,6 +359,11 @@ function getSelect(prop: any): string | null {
   return prop.select.name || null;
 }
 
+function trackingChannels(props: Record<string, any>): string[] {
+  return Object.entries(props ?? {}).flatMap(([label, prop]) =>
+    label.toLowerCase().replace(/\s+/g, "") === "platforms/channelsfortracking" ? getMultiSelect(prop) : []);
+}
+
 function getMultiSelect(prop: any): string[] {
   if (!prop || prop.type !== "multi_select" || !Array.isArray(prop.multi_select)) return [];
   return prop.multi_select.map((m: any) => m.name).filter(Boolean);
@@ -398,156 +406,87 @@ export async function findMonthlyRecapPageId(clientName: string, monthLabel: str
   return null;
 }
 
-// From a page, find the first uploaded PDF or a valid external PDF URL in its top-level blocks
-export async function findFirstPdfUrlFromPage(pageId: string): Promise<{ url: string; source: "uploaded" | "external" | "bookmark" } | null> {
-  let cursor: string | undefined = undefined;
+const multiplePdfMessage = "This recap has multiple PDFs for one community. Use Bulk to include all files, or provide the exact PDF link.";
+const ambiguousPdfMessage = "The recap does not identify a unique PDF for this community. Check the file assignments in Bulk or provide the exact PDF link.";
+
+// Legacy recap pages can contain several attachments. Never silently pick one of several reports.
+export async function findFirstPdfUrlFromPage(pageId: string) {
+  type Hit = { url: string; source: "uploaded" | "external" | "bookmark" };
+  const files = new Map<string, Hit>();
+  let fallback: Hit | null = null;
+  let cursor: string | undefined;
   do {
     const res = await notion.blocks.children.list({ block_id: pageId, start_cursor: cursor, page_size: 100 });
     for (const b of res.results as any[]) {
-      if (b.type === "file" && b.file) {
-        if (b.file.type === "file" && b.file.file?.url) {
-          const url = b.file.file.url as string;
-          if (url) return { url, source: "uploaded" };
-        }
-        if (b.file.type === "external" && b.file.external?.url) {
-          const url = b.file.external.url as string;
-          if (url) return { url, source: "external" };
-        }
-      }
-      if (b.type === "bookmark" && b.bookmark?.url) {
-        return { url: b.bookmark.url as string, source: "bookmark" };
-      }
-      if (b.type === "embed" && b.embed?.url) {
-        return { url: b.embed.url as string, source: "external" };
+      const file = b.type === "file" || b.type === "pdf" ? b[b.type] : null;
+      const link = b.type === "bookmark" || b.type === "embed" ? b[b.type]?.url : null;
+      const url = file?.file?.url || file?.external?.url || link;
+      if (!url) continue;
+      const hit: Hit = { url, source: file?.file?.url ? "uploaded" : b.type === "bookmark" ? "bookmark" : "external" };
+      if (b.type === "pdf" || /\.pdf(?:[?#]|$)/i.test(url) || /\.pdf$/i.test(file?.name ?? "")) {
+        files.set(url, hit);
+        if (files.size > 1) throw new Error(multiplePdfMessage);
+      } else {
+        fallback ??= hit;
       }
     }
     cursor = res.next_cursor || undefined;
   } while (cursor);
-  return null;
+  return files.values().next().value ?? fallback;
 }
 
-// Query Monthly Recaps database for a row that matches community + month label
-// Supports multi-community rows where:
-// - Community field contains multiple comma/newline-separated communities
-// - PDF To Attach field contains multiple files (multi-file property)
-// - PDFs are matched by filename (e.g., "APG_Whitehawk_..." matches "Whitehawk" community)
-// - Falls back to position-based matching if names don't match but counts align
+// In the single-report flow, an unmatched or shared file must never be substituted by position.
+function singleRecapPdf(community: string, communities: string[], pdfProp: any): string | null {
+  const files = getAllFilesFromProperty(pdfProp);
+  if (communities.length === 1) {
+    if (files.length > 1) throw new Error(multiplePdfMessage);
+    return files[0]?.url ?? getUrlOrText(pdfProp);
+  }
+  const target = normalizeForMatching(community);
+  if (!target || files.length < 2) throw new Error(ambiguousPdfMessage);
+  const matches = files.filter(file => {
+    const names = [normalizeForMatching(file.name)];
+    try {
+      const basename = decodeURIComponent(new URL(file.url).pathname.split("/").pop() || "");
+      names.push(normalizeForMatching(basename));
+    } catch {}
+    const owners = communities.map(normalizeForMatching).filter(c => c && names.some(name => name.includes(c)));
+    return owners.length === 1 && owners[0] === target;
+  });
+  if (matches.length !== 1) throw new Error(ambiguousPdfMessage);
+  return matches[0].url;
+}
+
 export async function getMonthlyRecapLinks(params: {
   communityName: string;
-  monthLabel: string; // e.g., "September 2025"
+  monthLabel: string;
 }): Promise<{ pdfUrl: string | null; lookerUrl: string | null } | null> {
-  // Find inline database on the Monthly Recaps parent page
-  const parentPageId = env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID;
-  const dbId = env.NOTION_MONTHLY_RECAPS_DB_ID || await findInlineDatabaseIdOnPage(parentPageId);
-  if (!dbId) {
-    console.log(`[getMonthlyRecapLinks] Could not find inline database on parent page ${parentPageId}`);
-    return null;
-  }
-
-  // Pull all pages of rows (filter client-side)
-  let cursor: string | undefined = undefined;
-  let pageCount = 0;
-  
+  const dbId = env.NOTION_MONTHLY_RECAPS_DB_ID || await findInlineDatabaseIdOnPage(env.NOTION_MONTHLY_RECAPS_PARENT_PAGE_ID);
+  if (!dbId) return null;
+  const month = params.monthLabel.trim();
+  const filter = await recapMonthFilter(dbId, month);
+  const target = params.communityName.trim().toLowerCase();
+  let match: { pdfUrl: string | null; lookerUrl: string | null } | null = null;
+  let cursor: string | undefined;
   do {
-    const res = await notion.databases.query({ 
-      database_id: dbId, 
-      page_size: 100,
-      start_cursor: cursor,
-    });
-    
-    pageCount++;
-    console.log(`[getMonthlyRecapLinks] Searching for community="${params.communityName}" month="${params.monthLabel}" (Page ${pageCount}, found ${res.results.length} rows)`);
-    
+    const res = await notion.databases.query({ database_id: dbId, page_size: 100, start_cursor: cursor, filter });
     for (const page of res.results as any[]) {
+      // The descriptor checks the month before resolving potentially expensive relations.
+      const row = await recapDescriptor(page, month);
+      if (!row?.communities.some(c => c.toLowerCase() === target)) continue;
+      if (match) throw new Error("Multiple recaps match that month and community. Select the correct row in Bulk or provide the exact PDF link.");
       const props = page.properties;
-      // Determine community value(s) from relation or title/text
-      let communities: string[] = [];
-      if (props?.Community?.type === "relation" && Array.isArray(props.Community.relation) && props.Community.relation.length > 0) {
-        communities = await getRelatedPageTitlesFromRelationProperty(props.Community);
-      } else {
-        const communityRaw = getPlainText(props?.Community) || getTitle(props?.Community);
-        communities = parseMultipleCommunities(communityRaw);
-        if (communities.length === 0 && communityRaw) communities = [communityRaw];
+      if (props.Community?.type === "relation" &&
+          (props.Community.has_more || props.Community.relation.length !== row.communities.length)) {
+        throw new Error(ambiguousPdfMessage);
       }
-      
-      // Determine month value (property could be select/date/title/rich_text/formula/rollup)
-      const month = getMonthLabelFromProperty(props?.["Recap Month"]) || getFirstTitleFromProperties({ RM: props?.["Recap Month"] });
-
-      // console.log(`[getMonthlyRecapLinks] Row: communities=${JSON.stringify(communities)} month="${month}"`);
-
-      // Check if this row matches the requested month
-      if ((month || "").trim() !== params.monthLabel.trim()) {
-        continue; // Wrong month, skip this row
-      }
-
-      // Check if the requested community is in this row
-      const matchesCommunity = communities.some(
-        c => c.trim().toLowerCase() === params.communityName.trim().toLowerCase()
-      );
-      
-      if (!matchesCommunity) {
-        // console.log(`[getMonthlyRecapLinks] No match - community not found in row`);
-        continue; // Community not found in this row
-      }
-
-      console.log(`[getMonthlyRecapLinks] ✓ Found matching row for community="${params.communityName}" month="${params.monthLabel}"`);
-
-      // Extract Looker URL (single URL for all communities)
-      const lookerUrl = getUrlOrText(props?.["Looker Studio Link (From Community)"]) || null;
-
-      // Handle PDF matching
-      let pdfUrl: string | null = null;
-
-      // First, try to get all files from the PDF property
-      const pdfProp = props?.["PDF To Attach"] || props?.PDF;
-      const allPdfFiles = getAllFilesFromProperty(pdfProp);
-      console.log(`[getMonthlyRecapLinks] Found ${allPdfFiles.length} PDF files:`, allPdfFiles.map(f => ({ name: f.name, url: f.url.substring(0, 50) + '...' })));
-
-      if (allPdfFiles.length > 0) {
-        // Multi-file property with one or more PDFs
-        if (communities.length === 1 && allPdfFiles.length === 1) {
-          // Simple case: single community, single PDF
-          pdfUrl = allPdfFiles[0].url;
-        } else if (communities.length > 1 && allPdfFiles.length > 1) {
-          // Multi-community row: try to match by filename
-          pdfUrl = matchPdfToCommunity(params.communityName, allPdfFiles);
-          
-          // Fallback: position-based matching if name matching fails
-          if (!pdfUrl && communities.length === allPdfFiles.length) {
-            const communityIndex = communities.findIndex(
-              c => c.trim().toLowerCase() === params.communityName.trim().toLowerCase()
-            );
-            if (communityIndex >= 0 && communityIndex < allPdfFiles.length) {
-              pdfUrl = allPdfFiles[communityIndex].url;
-            }
-          }
-        } else if (allPdfFiles.length === 1) {
-          // Multiple communities but only one PDF (use it for all)
-          pdfUrl = allPdfFiles[0].url;
-        } else {
-          // Try name matching regardless
-          pdfUrl = matchPdfToCommunity(params.communityName, allPdfFiles);
-        }
-      }
-
-      // Fallback: try the old getUrlOrText method (for URL or text fields)
-      if (!pdfUrl) {
-        pdfUrl = getUrlOrText(pdfProp);
-        if (pdfUrl) console.log(`[getMonthlyRecapLinks] Found PDF via getUrlOrText fallback`);
-      }
-
-      console.log(`[getMonthlyRecapLinks] Returning: pdfUrl=${pdfUrl ? pdfUrl.substring(0, 50) + '...' : null}, lookerUrl=${lookerUrl ? lookerUrl.substring(0, 50) + '...' : null}`);
-      return { pdfUrl, lookerUrl };
+      const pdfUrl = singleRecapPdf(params.communityName, row.communities, props["PDF To Attach"] || props.PDF);
+      match = { pdfUrl, lookerUrl: row.communities.length === 1 ? row.lookerUrl : null };
     }
-    
     cursor = res.next_cursor || undefined;
   } while (cursor);
-
-  console.log(`[getMonthlyRecapLinks] No matching row found`);
-  return null;
+  return match;
 }
-
-
 
 // List distinct recap month labels from the Monthly Recaps inline database
 export async function listAvailableRecapMonths(): Promise<string[]> {

@@ -1,4 +1,5 @@
 import fs from "fs";
+import { randomUUID } from "node:crypto";
 import os from "os";
 import path from "path";
 
@@ -34,13 +35,13 @@ export async function isDirectPdfUrl(url: string): Promise<boolean> {
 
 export async function downloadPdfToTmp(url: string, baseName: string): Promise<string> {
   const safe = sanitizeBaseName(baseName);
-  const target = path.join(os.tmpdir(), `${safe}.pdf`);
+  const target = path.join(os.tmpdir(), `${safe}-${randomUUID()}.pdf`);
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout for download
   
   try {
-    console.log(`[downloadPdfToTmp] Starting download: ${url.substring(0, 100)}...`);
+    console.log("[downloadPdfToTmp] Starting download");
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) {
       console.error(`[downloadPdfToTmp] Download failed with status ${res.status}`);
@@ -57,11 +58,12 @@ export async function downloadPdfToTmp(url: string, baseName: string): Promise<s
     const buf = Buffer.from(await res.arrayBuffer());
     clearTimeout(timeoutId);
     console.log(`[downloadPdfToTmp] Writing ${buf.length} bytes to ${target}`);
-    await fs.promises.writeFile(target, buf);
+    await fs.promises.writeFile(target, buf, { mode: 0o600, flag: "wx" });
     console.log(`[downloadPdfToTmp] Successfully saved PDF`);
     return target;
   } catch (err: any) {
     clearTimeout(timeoutId);
+    if (err.code !== "EEXIST") await fs.promises.unlink(target).catch(() => {});
     if (err.name === 'AbortError') {
       console.error(`[downloadPdfToTmp] Download timed out after 30s`);
       throw new Error(`PDF download timed out after 30 seconds`);

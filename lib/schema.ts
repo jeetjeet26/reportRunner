@@ -17,6 +17,9 @@ const SiteSection = ChannelSection;
 export const ExtractionSchema = z
   .object({
     site: SiteSection.optional(),
+    seo: ChannelSection.optional(),
+    youtube: ChannelSection.optional(),
+    geofencing: ChannelSection.optional(),
     google_ads: ChannelSection.optional(),
     meta_ads: ChannelSection.optional(),
     linkedin: ChannelSection.optional(),
@@ -37,6 +40,9 @@ export const ExtractionJsonSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
+    seo: { $ref: "#/$defs/channelSection" },
+    youtube: { $ref: "#/$defs/channelSection" },
+    geofencing: { $ref: "#/$defs/channelSection" },
     site: { $ref: "#/$defs/channelSection" },
     google_ads: { $ref: "#/$defs/channelSection" },
     meta_ads: { $ref: "#/$defs/channelSection" },
