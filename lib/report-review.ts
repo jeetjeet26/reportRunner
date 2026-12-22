@@ -71,6 +71,11 @@ export function reviewReport(
   const warnings = new Set<string>();
   const lines: string[] = [];
   const active = activeGoals(goals, month);
+  // A Looker delta alone does not identify the comparison window. The
+  // extraction contract has no authoritative start/end dates for it.
+  if (/\b(?:year[-\s–—]+(?:over|on|to)[-\s–—]+year|month[-\s–—]+(?:over|on|to)[-\s–—]+month|yoy|mom|(?:last|prior|previous)\s+(?:year|month)|a year ago)\b/i.test(markdown)) {
+    warnings.add("Check the comparison dates against the source before posting. A percentage change alone does not identify the period.");
+  }
   if (!markdown.trim()) warnings.add("The report has no draft text.");
   if (!scopes.length) warnings.add("Check the community mapping.");
   for (const {community, allowed_channels, sections} of scopes) {

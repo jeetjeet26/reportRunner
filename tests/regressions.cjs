@@ -289,3 +289,12 @@ test('Headings with wide letter spacing retain complete service names',async()=>
  const {channels}=await reportModules();
  assert.deepEqual([...channels.reportScope([],['@SEO'],text).allowed],['SEO']);
 });
+test('Unverified time comparisons are held for review before bulk posting', async()=>{
+  const {review}=await reportModules();
+  for (const label of ['year-over-year','YoY','from last month','month over month','a year ago']) {
+    const r=review.reviewReport(exampleText+'\nNew users rose 11% '+label+'.','November 2026',[exampleScope]);
+    assert.match(r.warnings[0],/comparison dates/);
+    assert.doesNotMatch(r.markdown,/Check the comparison/);
+  }
+  assert.equal(review.reviewReport(exampleText+'\nNew users rose 11% against the comparison period.','November 2026',[exampleScope]).warnings.length,0);
+});
